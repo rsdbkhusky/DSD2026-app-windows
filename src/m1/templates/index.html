@@ -108,6 +108,10 @@ AA:BB:CC:DD:EE:F2"></textarea>
                 <div class="col" style="display:flex;flex-direction:column;justify-content:center;gap:8px;">
                     <button class="btn-success" id="btnStart" onclick="startSession()">Start Session</button>
                     <button class="btn-danger" id="btnStop" onclick="stopSession()" disabled>Stop Session</button>
+                    <hr style="border-color:#eee;margin:4px 0">
+                    <button class="btn-warning" id="btnRecStart" onclick="startRecording()" disabled>Start Recording</button>
+                    <button class="btn-danger" id="btnRecStop" onclick="stopRecording()" disabled>Stop Recording</button>
+                    <span id="recordingStatus" style="font-size:13px;color:#7f8c8d">Not recording</span>
                     <div id="sessionStatus" class="status status-info">No active session</div>
                 </div>
             </div>
@@ -185,6 +189,7 @@ AA:BB:CC:DD:EE:F2"></textarea>
         let totalErrors = 0;
         let angleHistory = {};
         let sessionStartTime = null;
+        let recordingStartTime = null;  // JS time (ms) when recording started, null = not recording
         const JOINT_COLORS = ['#3498db','#e74c3c','#27ae60','#f39c12','#9b59b6','#1abc9c','#e67e22','#2c3e50'];
 
         function log(msg) {
@@ -364,23 +369,17 @@ AA:BB:CC:DD:EE:F2"></textarea>
                     throw new Error(startResult.errorMessage || 'S2 start failed');
                 }
 
-                await apiCall('/api/measurement/auto-upload/start', {
-                    method: 'POST',
-                    body: JSON.stringify({
-                        token: authToken,
-                        sessionId: currentSessionId,
-                        interval: 2.0,
-                    }),
-                });
-
                 document.getElementById('btnStart').disabled = true;
                 document.getElementById('btnStop').disabled = false;
+                document.getElementById('btnRecStart').disabled = false;
+                document.getElementById('btnRecStop').disabled = true;
                 document.getElementById('sessionStatus').className = 'status status-success';
                 document.getElementById('sessionStatus').textContent = `Session ${currentSessionId} active`;
                 document.getElementById('dataSection').classList.remove('hidden');
                 totalSamples = 0; totalAngles = 0; totalErrors = 0;
                 angleHistory = {};
                 sessionStartTime = Date.now();
+                recordingStartTime = null;
                 startDataPolling();
                 log(`Session started: ID=${currentSessionId}`);
             } catch (e) {
@@ -392,7 +391,10 @@ AA:BB:CC:DD:EE:F2"></textarea>
 
         async function stopSession() {
             try {
-                await apiCall('/api/measurement/auto-upload/stop', { method: 'POST' });
+                // Stop recording first if still active
+                if (recordingStartTime !== null) {
+                    await stopRecording();
+                }
 
                 const summary = await apiCall('/api/session/stop', {
                     method: 'POST',
@@ -405,15 +407,64 @@ AA:BB:CC:DD:EE:F2"></textarea>
                 stopDataPolling();
                 document.getElementById('btnStart').disabled = false;
                 document.getElementById('btnStop').disabled = true;
+                document.getElementById('btnRecStart').disabled = true;
+                document.getElementById('btnRecStop').disabled = true;
                 document.getElementById('sessionStatus').className = 'status status-info';
                 document.getElementById('sessionStatus').textContent =
                     `Session ended. Samples: ${summary.sampleCount}, Errors: ${summary.errorCount}`;
+                document.getElementById('recordingStatus').textContent = 'Not recording';
+                document.getElementById('recordingStatus').style.color = '#7f8c8d';
                 log(`Session stopped: ${summary.sampleCount} samples, ${summary.errorCount} errors`);
                 currentSessionId = null;
+                recordingStartTime = null;
             } catch (e) {
                 document.getElementById('sessionStatus').className = 'status status-error';
                 document.getElementById('sessionStatus').textContent = `Stop failed: ${e.message}`;
                 log(`Session stop failed: ${e.message}`);
+            }
+        }
+
+        // Recording
+        async function startRecording() {
+            try {
+                await apiCall('/api/recording/start', {
+                    method: 'POST',
+                    body: JSON.stringify({
+                        token: authToken,
+                        sessionId: currentSessionId,
+                    }),
+                });
+                recordingStartTime = Date.now();
+                // Reset chart data so t=0 starts from recording start
+                angleHistory = {};
+                document.getElementById('btnRecStart').disabled = true;
+                document.getElementById('btnRecStop').disabled = false;
+                document.getElementById('recordingStatus').textContent = 'Recording...';
+                document.getElementById('recordingStatus').style.color = '#e74c3c';
+                log('Recording started');
+            } catch (e) {
+                log(`Start recording failed: ${e.message}`);
+                alert(`Cannot start recording: ${e.message}`);
+            }
+        }
+
+        async function stopRecording() {
+            try {
+                const result = await apiCall('/api/recording/stop', {
+                    method: 'POST',
+                    body: JSON.stringify({
+                        token: authToken,
+                        sessionId: currentSessionId,
+                    }),
+                });
+                recordingStartTime = null;
+                document.getElementById('btnRecStart').disabled = false;
+                document.getElementById('btnRecStop').disabled = true;
+                document.getElementById('recordingStatus').textContent = 'Not recording';
+                document.getElementById('recordingStatus').style.color = '#7f8c8d';
+                log(`Recording stopped: ${result.sampleCount} samples, ${result.angleCount} angles, uploaded=${result.uploaded}`);
+            } catch (e) {
+                log(`Stop recording failed: ${e.message}`);
             }
         }
 
@@ -462,7 +513,8 @@ AA:BB:CC:DD:EE:F2"></textarea>
                 row.innerHTML = `<td>${ts}</td><td>${a.angleID}</td><td>${a.angle.toFixed(1)}&deg;</td>`;
 
                 if (!angleHistory[a.angleID]) angleHistory[a.angleID] = [];
-                const elapsed = (a.timestamp - sessionStartTime) / 1000; // seconds since start
+                const refTime = recordingStartTime || sessionStartTime;
+                const elapsed = (a.timestamp - refTime) / 1000;
                 angleHistory[a.angleID].push({ t: elapsed, angle: a.angle });
             }
             while (aBody.rows.length > 15) aBody.deleteRow(aBody.rows.length - 1);

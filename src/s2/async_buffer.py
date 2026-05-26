@@ -79,6 +79,15 @@ class AsyncBuffer:
             self._maybe_compact()
             return data
 
+    def reset_cursor(self, consumer_id: str) -> None:
+        """Reset a consumer's cursor so its next drain() only returns new data."""
+        with self._lock:
+            self._cursors[consumer_id] = (
+                len(self._sensor_data),
+                len(self._target_angles),
+                len(self._errors),
+            )
+
     def _maybe_compact(self) -> None:
         """Reclaim memory once all consumers have read past old data."""
         if not self._cursors:

@@ -296,11 +296,13 @@ class DataAcqCore:
         self._sample_count = 0
         self._error_count = 0
 
-        # Angle log file
-        self._angle_log = self._init_angle_log()
-        
+        self._recording = False
+        self._recording_start_time: Optional[float] = None
+        self._angle_log = None
+
         self._json_log_data = {
             "sessionId": session_id,
+            "recordingStartTime": None,
             "targetAngles": [],
             "errors": [],
             "sensorData": []
@@ -313,6 +315,39 @@ class DataAcqCore:
     @property
     def error_count(self) -> int:
         return self._error_count
+
+    @property
+    def is_recording(self) -> bool:
+        return self._recording
+
+    @property
+    def recording_start_time(self) -> Optional[float]:
+        return self._recording_start_time
+
+    def start_recording(self) -> None:
+        if self._recording:
+            return
+        self._recording = True
+        self._recording_start_time = time.time()
+        self._json_log_data["recordingStartTime"] = self._recording_start_time
+        self._json_log_data["targetAngles"] = []
+        self._json_log_data["errors"] = []
+        self._json_log_data["sensorData"] = []
+        self._angle_log = self._init_angle_log()
+        LOGGER.info("Recording started at t=%.3f", self._recording_start_time)
+
+    def stop_recording(self) -> dict:
+        self._recording = False
+        self._close_angle_log()
+        self._dump_json_log()
+        log_data = dict(self._json_log_data)
+        self._recording_start_time = None
+        self._json_log_data["recordingStartTime"] = None
+        self._json_log_data["targetAngles"] = []
+        self._json_log_data["errors"] = []
+        self._json_log_data["sensorData"] = []
+        LOGGER.info("Recording stopped")
+        return log_data
 
     def _init_angle_log(self):
         """Create a CSV log file for angle data in log/ directory."""
@@ -327,8 +362,8 @@ class DataAcqCore:
         return {"fh": fh, "writer": writer, "path": log_path}
 
     def _log_angles(self, angles: List[TargetAngle]) -> None:
-        """Write angle data points to the CSV log."""
-        if not self._angle_log:
+        """Write angle data points to the CSV log (only when recording)."""
+        if not self._recording or not self._angle_log:
             return
         writer = self._angle_log["writer"]
         for a in angles:
@@ -384,9 +419,6 @@ class DataAcqCore:
             except Exception:
                 LOGGER.exception("Error in S2 core poll loop")
             time.sleep(self._poll_interval)
-            
-        # Write JSON log when the poll loop ends
-        self._dump_json_log()
 
     def _poll_once(self) -> None:
         # Check sensor status
@@ -412,14 +444,15 @@ class DataAcqCore:
             if err is None:
                 valid_samples.append(sample)
                 self._sample_count += 1
-                
-                self._json_log_data["sensorData"].append({
-                    "timestamp": self._to_iso(sample.timestamp),
-                    "sensorId": sample.deviceId,
-                    "accX": sample.accX, "accY": sample.accY, "accZ": sample.accZ,
-                    "gyroX": sample.gyroX, "gyroY": sample.gyroY, "gyroZ": sample.gyroZ,
-                    "roll": sample.roll, "pitch": sample.pitch, "yaw": sample.yaw
-                })
+
+                if self._recording:
+                    self._json_log_data["sensorData"].append({
+                        "timestamp": self._to_iso(sample.timestamp),
+                        "sensorId": sample.deviceId,
+                        "accX": sample.accX, "accY": sample.accY, "accZ": sample.accZ,
+                        "gyroX": sample.gyroX, "gyroY": sample.gyroY, "gyroZ": sample.gyroZ,
+                        "roll": sample.roll, "pitch": sample.pitch, "yaw": sample.yaw
+                    })
             else:
                 self._error_count += 1
                 self._emit_error(
@@ -437,34 +470,28 @@ class DataAcqCore:
 
         # Compute angles
         angles = self._angle_computer.feed_samples(valid_samples)
-        
-        # 添加 targetAngles 必须在 if angles 外部或内部确保正确记录
+
         if angles:
             self._log_angles(angles)
             if self._on_angles:
                 self._on_angles(angles)
-                
-            for a in angles:
-                self._json_log_data["targetAngles"].append({
-                    "timestamp": self._to_iso(a.timestamp),
-                    "angleID": a.angleID,
-                    "angle": a.angle
-                })
-                
-            for a in angles:
-                self._json_log_data["targetAngles"].append({
-                    "timestamp": self._to_iso(a.timestamp),
-                    "angleID": a.angleID,
-                    "angle": a.angle
-                })
+
+            if self._recording:
+                for a in angles:
+                    self._json_log_data["targetAngles"].append({
+                        "timestamp": self._to_iso(a.timestamp),
+                        "angleID": a.angleID,
+                        "angle": a.angle
+                    })
 
     def _emit_error(self, event: ErrorEvent) -> None:
         if self._on_error:
             self._on_error(event)
-            
-        self._json_log_data["errors"].append({
-            "timestamp": self._to_iso(event.timestamp),
-            "sensorId": event.sensorId,
-            "errorType": event.errorType,
-            "message": event.message
-        })
+
+        if self._recording:
+            self._json_log_data["errors"].append({
+                "timestamp": self._to_iso(event.timestamp),
+                "sensorId": event.sensorId,
+                "errorType": event.errorType,
+                "message": event.message
+            })

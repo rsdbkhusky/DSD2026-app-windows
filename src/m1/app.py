@@ -190,9 +190,17 @@ def create_app(s2_module, api_client: Optional[V2ApiClient] = None) -> Flask:
     @app.route("/api/session/stop", methods=["POST"])
     def api_session_stop():
         """Stop data acquisition on S2 and end session on V2."""
+        nonlocal _upload_running
         data = request.get_json()
         try:
-            summary = get_s2().session.stop()
+            s2_session = get_s2().session
+
+            # Stop recording + auto-upload if still active
+            if s2_session.is_recording:
+                _upload_running = False
+                s2_session.stop_recording()
+
+            summary = s2_session.stop()
 
             if data.get("token") and data.get("sessionId"):
                 try:
@@ -213,6 +221,122 @@ def create_app(s2_module, api_client: Optional[V2ApiClient] = None) -> Flask:
             return jsonify({"error": str(e)}), 400
         except Exception as e:
             return jsonify({"error": str(e)}), 500
+
+    # ── Recording Control API ─────────────────────────────────────
+
+    @app.route("/api/recording/start", methods=["POST"])
+    def api_recording_start():
+        """Start recording: begin data accumulation + start auto-upload thread."""
+        nonlocal _upload_thread, _upload_running
+
+        data = request.get_json()
+        token = data.get("token")
+        session_id = data.get("sessionId")
+        interval = data.get("interval", 2.0)
+
+        if not token or not session_id:
+            return jsonify({"error": "token and sessionId required"}), 400
+
+        try:
+            s2_session = get_s2().session
+            s2_session.start_recording()
+        except RuntimeError as e:
+            return jsonify({"error": str(e)}), 400
+
+        # Start auto-upload thread (same proven mechanism as before)
+        if _upload_running:
+            return jsonify({"message": "Recording already in progress"}), 200
+
+        _upload_running = True
+
+        def upload_loop():
+            nonlocal _upload_running
+            while _upload_running:
+                try:
+                    if not get_s2().session.is_active or not get_s2().session.is_recording:
+                        break
+                    buf = get_s2().session.buffer
+                    if buf is None:
+                        break
+                    format_data = buf.drain("auto_upload")
+                    if format_data.sensorData or format_data.targetAngles:
+                        payload = format_data_to_measurement_payload(format_data)
+                        get_api().upload_measurement(
+                            session_id=session_id,
+                            target_angles=payload["targetAngles"],
+                            errors=payload["errors"],
+                            sensor_data=payload["sensorData"],
+                            token=token,
+                        )
+                        LOGGER.debug(
+                            "Auto-uploaded %d samples, %d angles",
+                            len(format_data.sensorData),
+                            len(format_data.targetAngles),
+                        )
+                except Exception:
+                    LOGGER.exception("Auto-upload error")
+                time.sleep(interval)
+            _upload_running = False
+
+        _upload_thread = threading.Thread(
+            target=upload_loop, daemon=True, name="m1-auto-upload"
+        )
+        _upload_thread.start()
+
+        return jsonify({
+            "message": "Recording started",
+            "recordingStartTime": s2_session._core.recording_start_time if s2_session._core else None,
+        }), 200
+
+    @app.route("/api/recording/stop", methods=["POST"])
+    def api_recording_stop():
+        """Stop recording: stop auto-upload, final drain+upload, save local log."""
+        nonlocal _upload_running
+
+        data = request.get_json()
+        token = data.get("token")
+        session_id = data.get("sessionId")
+
+        # Step 1: Stop auto-upload thread
+        _upload_running = False
+
+        # Step 2: Stop recording (dumps JSON log + CSV locally)
+        try:
+            s2_session = get_s2().session
+            log_data = s2_session.stop_recording()
+        except RuntimeError as e:
+            return jsonify({"error": str(e)}), 400
+
+        # Step 3: Final drain of any remaining buffer data and upload
+        uploaded = False
+        if token and session_id:
+            try:
+                buf = get_s2().session.buffer
+                if buf is not None:
+                    format_data = buf.drain("auto_upload")
+                    if format_data.sensorData or format_data.targetAngles:
+                        payload = format_data_to_measurement_payload(format_data)
+                        get_api().upload_measurement(
+                            session_id=session_id,
+                            target_angles=payload["targetAngles"],
+                            errors=payload["errors"],
+                            sensor_data=payload["sensorData"],
+                            token=token,
+                        )
+                uploaded = True
+                LOGGER.info("Final upload done: %d samples, %d angles",
+                            len(log_data.get("sensorData", [])),
+                            len(log_data.get("targetAngles", [])))
+            except Exception as upload_err:
+                LOGGER.warning("Final upload failed but local log saved: %s", upload_err)
+
+        return jsonify({
+            "message": "Recording stopped",
+            "sampleCount": len(log_data.get("sensorData", [])),
+            "angleCount": len(log_data.get("targetAngles", [])),
+            "errorCount": len(log_data.get("errors", [])),
+            "uploaded": uploaded,
+        }), 200
 
     # ── Data Reading API ──────────────────────────────────────────
 

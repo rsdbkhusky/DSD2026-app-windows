@@ -51,6 +51,10 @@ class S2SessionControl:
         return self._active
 
     @property
+    def is_recording(self) -> bool:
+        return self._core is not None and self._core.is_recording
+
+    @property
     def buffer(self) -> Optional[AsyncBuffer]:
         return self._buffer
 
@@ -136,6 +140,7 @@ class S2SessionControl:
             on_samples=self._buffer.push_samples,
             on_angles=self._buffer.push_angles,
             on_error=self._buffer.push_error,
+            session_id=sessionId,
         )
         self._core.start()
 
@@ -185,6 +190,24 @@ class S2SessionControl:
         self._current_s1 = None
 
         return summary
+
+    def start_recording(self) -> None:
+        """Start recording sensor data and angles."""
+        if not self._active or self._core is None:
+            raise RuntimeError("No active session — cannot start recording")
+        # Reset auto_upload cursor so uploads only include recording-period data
+        if self._buffer is not None:
+            self._buffer.reset_cursor("auto_upload")
+        self._core.start_recording()
+        LOGGER.info("S2 recording started for session %d", self._session_context.sessionId)
+
+    def stop_recording(self) -> dict:
+        """Stop recording and return the accumulated JSON log data."""
+        if not self._active or self._core is None:
+            raise RuntimeError("No active session — cannot stop recording")
+        log_data = self._core.stop_recording()
+        LOGGER.info("S2 recording stopped for session %d", self._session_context.sessionId)
+        return log_data
 
 
 class S2DataProvider:

@@ -104,6 +104,21 @@ class V2ApiClient:
         resp.raise_for_status()
         return resp.json()
 
+    def delete_session(self, session_id: int, token: str) -> dict:
+        """DELETE /sessions/:id
+
+        Returns the parsed JSON response, or an empty dict if the V2
+        server returns no body (204 No Content / empty 200).
+        """
+        resp = self._session.delete(
+            self._url(f"/sessions/{session_id}"),
+            headers=self._auth_header(token),
+        )
+        resp.raise_for_status()
+        if not resp.text or not resp.text.strip():
+            return {}
+        return resp.json()
+
     # ── Measurements (IS §3.4) ───────────────────────────────────
 
     def upload_measurement(

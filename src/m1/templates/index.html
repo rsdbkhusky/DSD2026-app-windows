@@ -108,6 +108,7 @@ AA:BB:CC:DD:EE:F2"></textarea>
                 <div class="col" style="display:flex;flex-direction:column;justify-content:center;gap:8px;">
                     <button class="btn-success" id="btnStart" onclick="startSession()">Start Session</button>
                     <button class="btn-danger" id="btnStop" onclick="stopSession()" disabled>Stop Session</button>
+                    <button class="btn-warning" id="btnCancel" onclick="cancelSession()" disabled>Cancel Session</button>
                     <hr style="border-color:#eee;margin:4px 0">
                     <button class="btn-warning" id="btnRecStart" onclick="startRecording()" disabled>Start Recording</button>
                     <button class="btn-danger" id="btnRecStop" onclick="stopRecording()" disabled>Stop Recording</button>
@@ -371,6 +372,7 @@ AA:BB:CC:DD:EE:F2"></textarea>
 
                 document.getElementById('btnStart').disabled = true;
                 document.getElementById('btnStop').disabled = false;
+                document.getElementById('btnCancel').disabled = false;
                 document.getElementById('btnRecStart').disabled = false;
                 document.getElementById('btnRecStop').disabled = true;
                 document.getElementById('sessionStatus').className = 'status status-success';
@@ -378,7 +380,7 @@ AA:BB:CC:DD:EE:F2"></textarea>
                 document.getElementById('dataSection').classList.remove('hidden');
                 totalSamples = 0; totalAngles = 0; totalErrors = 0;
                 angleHistory = {};
-                sessionStartTime = Date.now();
+                sessionStartTime = null;  // set from first data point
                 recordingStartTime = null;
                 startDataPolling();
                 log(`Session started: ID=${currentSessionId}`);
@@ -390,13 +392,93 @@ AA:BB:CC:DD:EE:F2"></textarea>
         }
 
         async function stopSession() {
+            // Stop recording first if still active (no upload yet)
+            if (recordingStartTime !== null) {
+                await stopRecording();
+            }
+
+            // Stop data polling immediately — no more data collection
+            stopDataPolling();
+
+            // Show uploading status
+            document.getElementById('btnStart').disabled = true;
+            document.getElementById('btnStop').disabled = true;
+            document.getElementById('btnCancel').disabled = true;
+            document.getElementById('btnRecStart').disabled = true;
+            document.getElementById('btnRecStop').disabled = true;
+            document.getElementById('sessionStatus').textContent = '数据上传中...';
+            document.getElementById('sessionStatus').style.color = '#f39c12';
+            document.getElementById('recordingStatus').textContent = '数据上传中...';
+            document.getElementById('recordingStatus').style.color = '#f39c12';
+            log('Stopping session, uploading data...');
+
             try {
-                // Stop recording first if still active
-                if (recordingStartTime !== null) {
-                    await stopRecording();
+                const summary = await apiCall('/api/session/stop', {
+                    method: 'POST',
+                    body: JSON.stringify({
+                        token: authToken,
+                        sessionId: currentSessionId,
+                    }),
+                });
+                document.getElementById('btnStart').disabled = false;
+                document.getElementById('btnStop').disabled = true;
+                document.getElementById('btnCancel').disabled = true;
+                document.getElementById('btnRecStart').disabled = true;
+                document.getElementById('btnRecStop').disabled = true;
+
+                // Upload result feedback
+                const hasUpload = summary.batchesUploaded !== undefined;
+                if (hasUpload && summary.batchesFailed > 0) {
+                    document.getElementById('sessionStatus').className = 'status status-error';
+                    document.getElementById('sessionStatus').textContent =
+                        `上传失败 (${summary.batchesUploaded}/${summary.batchesUploaded + summary.batchesFailed} 批). Samples: ${summary.sampleCount}`;
+                    document.getElementById('recordingStatus').textContent = '上传失败';
+                    document.getElementById('recordingStatus').style.color = '#e74c3c';
+                } else if (hasUpload && summary.batchesUploaded > 0) {
+                    document.getElementById('sessionStatus').className = 'status status-success';
+                    document.getElementById('sessionStatus').textContent =
+                        `数据上传完成. Samples: ${summary.sampleCount}, Errors: ${summary.errorCount}`;
+                    document.getElementById('recordingStatus').textContent = '数据上传完成';
+                    document.getElementById('recordingStatus').style.color = '#27ae60';
+                } else {
+                    document.getElementById('sessionStatus').className = 'status status-info';
+                    document.getElementById('sessionStatus').textContent =
+                        `Session ended. Samples: ${summary.sampleCount}, Errors: ${summary.errorCount}`;
+                    document.getElementById('recordingStatus').textContent = 'Not recording';
+                    document.getElementById('recordingStatus').style.color = '#7f8c8d';
                 }
 
-                const summary = await apiCall('/api/session/stop', {
+                log(`Session stopped: ${summary.sampleCount} samples, ${summary.errorCount} errors` +
+                    (hasUpload ? `, upload ${summary.batchesUploaded}/${summary.batchesUploaded + summary.batchesFailed} batches` : ''));
+                currentSessionId = null;
+                recordingStartTime = null;
+            } catch (e) {
+                document.getElementById('btnStart').disabled = false;
+                document.getElementById('btnStop').disabled = true;
+                document.getElementById('btnCancel').disabled = true;
+                document.getElementById('sessionStatus').className = 'status status-error';
+                document.getElementById('sessionStatus').textContent = `上传失败: ${e.message}`;
+                document.getElementById('recordingStatus').textContent = '上传失败';
+                document.getElementById('recordingStatus').style.color = '#e74c3c';
+                log(`Session stop failed: ${e.message}`);
+                currentSessionId = null;
+                recordingStartTime = null;
+            }
+        }
+
+        async function cancelSession() {
+            if (!confirm('Cancel this session? All data will be discarded and the session will be deleted from the server.')) return;
+            try {
+                // Stop recording first if still active (data is discarded, not uploaded)
+                if (recordingStartTime !== null) {
+                    recordingStartTime = null;
+                    document.getElementById('btnRecStart').disabled = true;
+                    document.getElementById('btnRecStop').disabled = true;
+                    document.getElementById('recordingStatus').textContent = 'Not recording';
+                    document.getElementById('recordingStatus').style.color = '#7f8c8d';
+                }
+
+                const result = await apiCall('/api/session/cancel', {
                     method: 'POST',
                     body: JSON.stringify({
                         token: authToken,
@@ -407,20 +489,22 @@ AA:BB:CC:DD:EE:F2"></textarea>
                 stopDataPolling();
                 document.getElementById('btnStart').disabled = false;
                 document.getElementById('btnStop').disabled = true;
+                document.getElementById('btnCancel').disabled = true;
                 document.getElementById('btnRecStart').disabled = true;
                 document.getElementById('btnRecStop').disabled = true;
                 document.getElementById('sessionStatus').className = 'status status-info';
-                document.getElementById('sessionStatus').textContent =
-                    `Session ended. Samples: ${summary.sampleCount}, Errors: ${summary.errorCount}`;
+                document.getElementById('sessionStatus').textContent = 'Session cancelled';
                 document.getElementById('recordingStatus').textContent = 'Not recording';
                 document.getElementById('recordingStatus').style.color = '#7f8c8d';
-                log(`Session stopped: ${summary.sampleCount} samples, ${summary.errorCount} errors`);
+                document.getElementById('dataSection').classList.add('hidden');
                 currentSessionId = null;
                 recordingStartTime = null;
+                angleHistory = {};
+                totalSamples = 0; totalAngles = 0; totalErrors = 0;
+                log(`Session cancelled: V2 deleted=${result.v2Deleted}, local files cleaned=${result.localFilesCleaned}`);
             } catch (e) {
-                document.getElementById('sessionStatus').className = 'status status-error';
-                document.getElementById('sessionStatus').textContent = `Stop failed: ${e.message}`;
-                log(`Session stop failed: ${e.message}`);
+                log(`Cancel session failed: ${e.message}`);
+                alert(`Cannot cancel session: ${e.message}`);
             }
         }
 
@@ -435,8 +519,6 @@ AA:BB:CC:DD:EE:F2"></textarea>
                     }),
                 });
                 recordingStartTime = Date.now();
-                // Reset chart data so t=0 starts from recording start
-                angleHistory = {};
                 document.getElementById('btnRecStart').disabled = true;
                 document.getElementById('btnRecStop').disabled = false;
                 document.getElementById('recordingStatus').textContent = 'Recording...';
@@ -449,6 +531,9 @@ AA:BB:CC:DD:EE:F2"></textarea>
         }
 
         async function stopRecording() {
+            document.getElementById('btnRecStart').disabled = true;
+            document.getElementById('btnRecStop').disabled = true;
+
             try {
                 const result = await apiCall('/api/recording/stop', {
                     method: 'POST',
@@ -459,11 +544,13 @@ AA:BB:CC:DD:EE:F2"></textarea>
                 });
                 recordingStartTime = null;
                 document.getElementById('btnRecStart').disabled = false;
-                document.getElementById('btnRecStop').disabled = true;
                 document.getElementById('recordingStatus').textContent = 'Not recording';
                 document.getElementById('recordingStatus').style.color = '#7f8c8d';
-                log(`Recording stopped: ${result.sampleCount} samples, ${result.angleCount} angles, uploaded=${result.uploaded}`);
+                log(`Recording stopped: ${result.sampleCount} samples, ${result.angleCount} angles (upload at session stop)`);
             } catch (e) {
+                recordingStartTime = null;
+                document.getElementById('btnRecStart').disabled = false;
+                document.getElementById('btnRecStop').disabled = true;
                 log(`Stop recording failed: ${e.message}`);
             }
         }
@@ -505,6 +592,15 @@ AA:BB:CC:DD:EE:F2"></textarea>
             }
             while (tbody.rows.length > 20) tbody.deleteRow(tbody.rows.length - 1);
 
+            // Lazy-init session start time from first data point (guarantees t=0)
+            if (sessionStartTime === null) {
+                if (data.targetAngles.length > 0) {
+                    sessionStartTime = data.targetAngles[0].timestamp;
+                } else if (data.sensorData.length > 0) {
+                    sessionStartTime = data.sensorData[0].timestamp;
+                }
+            }
+
             // Update angle history (full session, no truncation)
             const aBody = document.getElementById('angleTable');
             for (const a of data.targetAngles) {
@@ -513,9 +609,7 @@ AA:BB:CC:DD:EE:F2"></textarea>
                 row.innerHTML = `<td>${ts}</td><td>${a.angleID}</td><td>${a.angle.toFixed(1)}&deg;</td>`;
 
                 if (!angleHistory[a.angleID]) angleHistory[a.angleID] = [];
-                const refTime = recordingStartTime || sessionStartTime;
-                const elapsed = (a.timestamp - refTime) / 1000;
-                angleHistory[a.angleID].push({ t: elapsed, angle: a.angle });
+                angleHistory[a.angleID].push({ ts: a.timestamp, angle: a.angle });
             }
             while (aBody.rows.length > 15) aBody.deleteRow(aBody.rows.length - 1);
 
@@ -577,11 +671,15 @@ AA:BB:CC:DD:EE:F2"></textarea>
             }
 
             // Determine time and angle ranges
+            const refTime = recordingStartTime || sessionStartTime;
+            const isRecording = recordingStartTime !== null;
             let tMin = Infinity, tMax = -Infinity, aMin = Infinity, aMax = -Infinity;
             for (const joint of joints) {
                 for (const p of angleHistory[joint]) {
-                    if (p.t < tMin) tMin = p.t;
-                    if (p.t > tMax) tMax = p.t;
+                    if (isRecording && p.ts < recordingStartTime) continue;
+                    const t = (p.ts - refTime) / 1000;
+                    if (t < tMin) tMin = t;
+                    if (t > tMax) tMax = t;
                     if (p.angle < aMin) aMin = p.angle;
                     if (p.angle > aMax) aMax = p.angle;
                 }
@@ -619,14 +717,15 @@ AA:BB:CC:DD:EE:F2"></textarea>
             // Draw lines
             joints.forEach((joint, idx) => {
                 const pts = angleHistory[joint];
-                if (pts.length < 2) return;
+                const filtered = isRecording ? pts.filter(p => p.ts >= recordingStartTime) : pts;
+                if (filtered.length < 2) return;
                 const color = JOINT_COLORS[idx % JOINT_COLORS.length];
                 ctx.strokeStyle = color;
                 ctx.lineWidth = 2;
                 ctx.beginPath();
-                ctx.moveTo(xOf(pts[0].t), yOf(pts[0].angle));
-                for (let i = 1; i < pts.length; i++) {
-                    ctx.lineTo(xOf(pts[i].t), yOf(pts[i].angle));
+                ctx.moveTo(xOf((filtered[0].ts - refTime) / 1000), yOf(filtered[0].angle));
+                for (let i = 1; i < filtered.length; i++) {
+                    ctx.lineTo(xOf((filtered[i].ts - refTime) / 1000), yOf(filtered[i].angle));
                 }
                 ctx.stroke();
             });
